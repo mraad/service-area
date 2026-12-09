@@ -4,6 +4,7 @@ Graph and costs come from edges.parquet (the same noded Streets the ArcGIS ND is
 arrays with node ids and one cost per direction (Graph.from_arrays).
 Costs are fp64 so cumulative minutes match Network Analyst to ~1e-12.
 """
+import functools
 import cupy as cp
 import numpy as np
 import pyarrow.parquet as pq
@@ -62,6 +63,57 @@ void sssp(const int* __restrict__ rowptr, const int* __restrict__ col, const dou
 """
 _kernel = cp.RawKernel(_SRC, "sssp")
 
+# The same worklist for one start point on a network of any size. dist (all inf) and in (all 0) are kept
+# between solves; the kernel lists every node it gives a cost (touched), so the caller reads and resets
+# only those nodes. The work of a solve follows the reached area, not N.
+_SRC_SPARSE = r"""
+extern "C" __global__
+void sssp_sparse(const int* __restrict__ rowptr, const int* __restrict__ col, const double* __restrict__ w,
+                 int u, int v, double cu, double cv, double cutoff,
+                 double* dist, int* in, int* cur, int* nxt, int* touched, int cap, int* stat)
+{
+    const unsigned long long INF = 0x7ff0000000000000ULL;
+    volatile double* d = dist;
+    __shared__ int ncur, nnext;
+    if (threadIdx.x == 0) {
+        ncur = 0; int nt = 0;
+        if (cu <= cutoff) { d[u] = cu; cur[ncur++] = u; touched[nt++] = u; }
+        if (cv <= cutoff) { if (v == u) { if (cv < d[u]) d[u] = cv; if (ncur == 0) { cur[ncur++] = u; touched[nt++] = u; } }
+                            else { d[v] = cv; cur[ncur++] = v; touched[nt++] = v; } }
+        nnext = 0; stat[0] = nt; stat[1] = 0;
+    }
+    __syncthreads();
+    while (ncur > 0) {
+        for (int k = threadIdx.x; k < ncur; k += blockDim.x) {
+            int i = cur[k];
+            double di = d[i];
+            for (int a = rowptr[i]; a < rowptr[i + 1]; ++a) {
+                double nd = di + w[a];
+                if (nd > cutoff) continue;
+                int j = col[a];
+                unsigned long long* p = (unsigned long long*)(dist + j);
+                unsigned long long nb = (unsigned long long)__double_as_longlong(nd);
+                unsigned long long old = atomicMin(p, nb);
+                if (old > nb) {
+                    if (old == INF) { int t = atomicAdd(stat, 1); if (t < cap) touched[t] = j; else stat[1] = 1; }
+                    if (atomicExch(in + j, 1) == 0) { int q = atomicAdd(&nnext, 1); if (q < cap) nxt[q] = j; else stat[1] = 1; }
+                }
+            }
+        }
+        __syncthreads();
+        if (threadIdx.x == 0 && nnext > cap) nnext = cap;  // overflow: stat[1] is set, the caller raises
+        __syncthreads();
+        for (int k = threadIdx.x; k < nnext; k += blockDim.x) in[nxt[k]] = 0;
+        __syncthreads();
+        if (threadIdx.x == 0) { ncur = nnext; nnext = 0; }
+        int* t = cur; cur = nxt; nxt = t;
+        __syncthreads();
+    }
+}
+"""
+_kernel_sparse = cp.RawKernel(_SRC_SPARSE, "sssp_sparse")
+SPARSE_CAP = 1 << 22  # most nodes one solve may reach (4 M; a 10-minute area in the densest city is far below)
+
 
 class Graph:
     """Street graph. Edge e runs from node eu[e] to node ev[e] (its digitized direction).
@@ -95,7 +147,7 @@ class Graph:
         self.wf, self.wb = np.asarray(wf, np.float64), np.asarray(wb, np.float64)
         self.w = self.wf
         self.geom = geom
-        self.eid_to_idx = {int(e): i for i, e in enumerate(self.eid)}
+        self._sp = None  # arrays of reach_sparse, made on first use
         self.eu, self.ev = eu.astype(np.int32), ev.astype(np.int32)
         self.N = int(max(eu.max(), ev.max())) + 1
         fwd, back = np.isfinite(self.wf), np.isfinite(self.wb)  # only allowed travel becomes an arc
@@ -103,13 +155,15 @@ class Graph:
         dst = np.concatenate([self.ev[fwd], self.eu[back]])
         wt = np.concatenate([self.wf[fwd], self.wb[back]])
         order = np.argsort(src, kind="stable")
-        rowptr = np.zeros(self.N + 1, np.int32)
-        np.add.at(rowptr, src + 1, 1)
-        self.rowptr = np.cumsum(rowptr).astype(np.int32)
+        self.rowptr = np.concatenate([[0], np.cumsum(np.bincount(src, minlength=self.N))]).astype(np.int32)
         self.col = dst[order].astype(np.int32)
         self.warc = wt[order]
         self.tree = shapely.STRtree(geom) if geom is not None else None
         self._dev = None  # device arrays, uploaded on first GPU use (CPU-only workers never touch CUDA)
+
+    @functools.cached_property
+    def eid_to_idx(self):
+        return {int(e): i for i, e in enumerate(self.eid)}
 
     def dev(self):
         if self._dev is None:
@@ -159,7 +213,6 @@ class Graph:
         [0,a1] is travel along the edge (cost wf), [b0,1] against it (cost wb); a direction that is not
         allowed (inf) gives no interval, and the own interval does not grow on that side.
         """
-        out = {k: [] for k in ("fac", "brk", "edge", "a1", "b0", "c0", "c1", "s0", "s1")}
         cutoff = max(breaks)
         _, _, _, d_eu, d_ev, d_wf, d_wb = self.dev()
         cu = dist[:, d_eu]  # F x E
@@ -169,9 +222,14 @@ class Graph:
         own_e = cp.asarray(np.asarray(edge_idx))
         hit[own_f, own_e] = True
         f_idx, e_idx = cp.nonzero(hit)
-        c0, c1, wf, wb = cu[f_idx, e_idx], cv[f_idx, e_idx], d_wf[e_idx], d_wb[e_idx]
         fr = cp.asarray(np.asarray(frac, np.float64))[f_idx]
-        own = e_idx == own_e[f_idx]
+        return self._records(f_idx, e_idx, cu[f_idx, e_idx], cv[f_idx, e_idx], fr, e_idx == own_e[f_idx], breaks)
+
+    def _records(self, f_idx, e_idx, c0, c1, fr, own, breaks):
+        """The reached records of `reached` from the node costs c0, c1 at the two ends of edges e_idx."""
+        out = {k: [] for k in ("fac", "brk", "edge", "a1", "b0", "c0", "c1", "s0", "s1")}
+        d_wf, d_wb = self.dev()[5:7]
+        wf, wb = d_wf[e_idx], d_wb[e_idx]
         for B in breaks:
             a1 = cp.clip((B - c0) / wf, 0.0, 1.0)
             b0 = cp.clip(1.0 - (B - c1) / wb, 0.0, 1.0)
@@ -186,6 +244,49 @@ class Graph:
             for k, v in (("a1", a1), ("b0", b0), ("c0", c0), ("c1", c1), ("s0", s0), ("s1", s1)):
                 out[k].append(cp.asnumpy(v[keep]))
         return {k: np.concatenate(v) for k, v in out.items()}
+
+    def reach_sparse(self, edge, frac, breaks, threads=256):
+        """`reached(sssp(...))` for one start point, with work that follows the reached area and not N.
+
+        Same records, same order. For a network too large for the N-sized arrays of `sssp`.
+        """
+        d_rowptr, d_col, d_w, d_eu, d_ev = self.dev()[:5]
+        if self._sp is None:
+            # streets at each node (both ends), as CSR: the edges a reached node can put in the result
+            node = np.concatenate([self.eu, self.ev])
+            order = np.argsort(node, kind="stable")
+            ptr = np.concatenate([[0], np.cumsum(np.bincount(node, minlength=self.N))])
+            self._sp = (cp.full(self.N, cp.inf), cp.zeros(self.N, cp.int32), cp.empty(SPARSE_CAP, cp.int32),
+                        cp.empty(SPARSE_CAP, cp.int32), cp.empty(SPARSE_CAP, cp.int32), cp.zeros(2, cp.int32),
+                        cp.asarray(ptr), cp.asarray((order % len(self.eu)).astype(np.int32)))
+        dist, inq, qa, qb, touched, stat, inc_ptr, inc_edge = self._sp
+        edge, frac, cutoff = int(edge), float(frac), float(max(breaks))
+        wf, wb = self.wf[edge], self.wb[edge]
+        # seeds as in `sssp`: inf (no seed) where that travel is not allowed; on a node the cost is 0
+        cu = frac * wb if np.isfinite(wb) else (0.0 if frac == 0.0 else np.inf)
+        cv = (1.0 - frac) * wf if np.isfinite(wf) else (0.0 if frac == 1.0 else np.inf)
+        _kernel_sparse((1,), (threads,), (d_rowptr, d_col, d_w, np.int32(self.eu[edge]), np.int32(self.ev[edge]),
+                                           np.float64(cu), np.float64(cv), np.float64(cutoff),
+                                           dist, inq, qa, qb, touched, np.int32(SPARSE_CAP), stat))
+        n, over = (int(x) for x in stat.get())
+        if over:
+            dist.fill(cp.inf)
+            inq.fill(0)
+            raise RuntimeError(f"a solve reached more than {SPARSE_CAP} nodes; raise SPARSE_CAP")
+        nodes = touched[:n]
+        try:
+            start = inc_ptr[nodes]
+            cum = cp.cumsum(inc_ptr[nodes + 1] - start)
+            pos = cp.arange(int(cum[-1])) if n else cp.arange(0)
+            k = cp.searchsorted(cum, pos, side="right")
+            e_idx = cp.unique(cp.concatenate([inc_edge[start[k] + pos - (cum[k] - (inc_ptr[nodes + 1] - start)[k])],
+                                              cp.asarray([edge], cp.int32)])).astype(cp.int64)
+            c0, c1 = dist[d_eu[e_idx]], dist[d_ev[e_idx]]
+        finally:
+            dist[nodes] = cp.inf  # ready for the next solve, also when a step above fails (costs left here would be wrong answers)
+        hit = (c0 < cutoff) | (c1 < cutoff) | (e_idx == edge)
+        e_idx, c0, c1 = e_idx[hit], c0[hit], c1[hit]
+        return self._records(cp.zeros(len(e_idx), cp.int64), e_idx, c0, c1, cp.full(len(e_idx), frac), e_idx == edge, breaks)
 
 
 def intervals(a1, b0, s0, s1):

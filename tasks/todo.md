@@ -1,5 +1,39 @@
 # CUDA service areas — todo
 
+## Nationwide StreetMap Premium (branch `smp-nationwide`) — plan 2026-12-09, confirmed by user 2026-12-09
+
+Goal: click or hover anywhere in the US and get the 1 / 5 / 10 min service area at interactive speed, and show the speed.
+
+Facts (measured 2026-12-09):
+- `/Users/mraad/data/SMP_R4_Q3.gdb` (Mac, 29 GB): one layer, `Streets`, 52,683,702 lines, WGS84. Node ids, `FT_Minutes` / `TF_Minutes`, one-way and car flags. No turn table, no network dataset.
+- Branch `smp-network` (base of this branch) has export, checks, 1-degree grid, NetworkX reference, CUDA batch. No SMP export exists on any host yet.
+- Hosts that answer: `gc5` (2 x 96 GB GPU, 499 GB RAM, 835 GB disk), `spark1` (GB10). `gpu-x86` / `gpu-arm` do not resolve.
+- Current kernel clears and allocates 20 bytes x N per start point (`engine.py` sssp); `Builder.__init__` precomputes faces and Voronoi cells for the whole graph; server projects to EPSG:3735. None of the three scales to 52.7 M streets as is.
+
+Design:
+- Graph: whole nation resident on one gc5 GPU (CSR of ~105 M arcs, a few GB). No paging of the graph on the server.
+- Solve: sparse kernel. Persistent cost array; a solve records the nodes it touches and resets only those. Cost of a solve follows the reached area, not N. fp64 and cutoff rule unchanged.
+- Geometry is what pages: small tiles (about 5 km, with a halo) hold street geometry and the Builder precompute. LRU cache on the server; a tile loads when a solve first reaches it. Projection: local metric projection per tile in place of EPSG:3735.
+- Browser: server mode first (map pans freely, each click/hover calls `/sa`, panel shows solve / polygon / total ms and tiles loaded). Streets drawn from the same tiles, paged by viewport. Browser-side engine (WebGPU + paged tiles) is a later milestone, not in this plan.
+- Fidelity: this gdb cannot be solved by Network Analyst as is (no network dataset), so the exact check is the directed NetworkX reference on the branch; tiled polygons are checked against one untiled Builder on the same window (IoU >= 0.99, Hausdorff <= 50 ft, existing gates).
+
+Steps:
+- [x] 1. (2026-12-09: 52,683,702 rows exported on the Mac, unique OBJECTIDs, SHA-256 of all 27 files verified on gc5; `prep/11` full-table checks run: node ids agree with end points, 0 bad times, 0 multi-part lines, fastest street 150 km/h, `results/smp_checks.json`) Export: run `prep/10_export_smp.py` on the Mac against the named gdb; copy Parquet to gc5; run `prep/11_check_smp.py` (node ids vs end points, fastest street, components). Proof: `results/smp_checks.json`.
+- [x] 2. (2026-12-09: `prep/14_graph_smp.py`, 50,757,140 car-usable streets in 48 states + DC, 40,550,122 nodes, built in 20 s; server load 60 s, 3.8 GB on the GPU) National graph: build CSR from node ids and per-direction minutes (`Graph.from_arrays`), save as arrays for fast server start. Proof: load time and GPU memory recorded.
+- [x] 3. (2026-12-09: `Graph.reach_sparse` done; 15 Python tests pass on gc5; records identical to the dense solver at 300 Adams start points; NetworkX reference on SMP: 330 start points (300 random streets, 30 cities), 5,277,188 rows, 0 rows in one output only, largest difference 0, gate PASS, `results/parity_smp.md`; made by `cuda/batch_national.py`) Sparse kernel in `engine.py` (touched-list reset); existing Adams gate and Python tests must stay identical; NetworkX reference on Franklin + state-border start points (`compare_ref.py`). Proof: 0 cost mismatches.
+- [x] 4. (2026-12-09: 5 km tiles in one national conformal projection, 1 km margin, made on first use and kept, least recently used dropped; snap by one national STRtree, 0.2 ms) Tiles: replace the 1-degree grid by small tiles with halo; national snap index (`locate`) on tiles.
+- [ ] 5. (2026-12-09: done except the gate result below. Streets cross with no node at bridges, so `noded_faces` splits them first; faces wider than the margin come from `prep/15_faces_smp.py` (1,169,363 faces, 2 too wide); piece counts are fixed per street nationally. `parity/compare_tiles.py`, 150 polygons: 146 pass, minimum IoU 0.999933; 4 fail, all 4 only by slits narrower than 2 mm in one polygon (0.06-1.8 ft after such gaps are closed), labelled, gate FAIL kept, no tolerance changed; measured with `compare.hausdorff` in true feet; `results/smp_tiles.md`) Tiled Builder: per-tile precompute, LRU, union across tiles. Risk: faces and nearest-street cells that cross tile borders. Proof: tiled vs untiled gate on rural, urban (Franklin) and border samples.
+- [x] 6. (2026-12-09: `cuda/server_smp.py`, `web/national.html`; page checked in headless Chrome at Columbus and rural Kansas, `docs/images/national_*.png`; street tiles for display NOT done) Server: `cuda/server.py` national mode (`/sa`, `/config`, street tiles); web page pans nationwide, hover/click as before, timing panel.
+- [ ] 7. (2026-12-09: `parity/latency_smp.py` -> `results/latency_smp.md`, 20 cities + 100 random places; figure and README NOT done) Speed proof: `parity/latency.py` at random points nationwide, by density class, cold tile vs warm; p50 / p95 table and figure in `results/` and README.
+
+Findings 2026-12-09 (gc5, national graph): snap 0.2 ms; GPU solve 2-47 ms (10 min, Columbus: 45,000 streets). Polygon is the slow stage: warm 65 ms rural, 0.3 s for 5 min urban, 1.2 s for 10 min urban (16 + 16 threads); cold tiles up to 8 s. 80 % of it is the GEOS union of the buffers. Tiles of 2.5 km and 1.25 km are slower (margin overhead). Blocks wider than the tile margin were not filled (rural IoU 0.93 / 0.83 between tile sizes): `prep/15_faces_smp.py` finds them nationally, `National.big_faces` fills them.
+
+Audit fixes 1-10 applied 2026-12-09 (bounds on /sa, reset after a failed solve, `noded_faces` test, shared Hausdorff, old SMP scripts deleted, tile built once, `web/common.js`); Adams batch outputs byte-identical, Adams gate PASS, 17 Python tests pass.
+
+Next (speed): the polygon union in dense cities (warm p50 0.23 s at 5 min, 0.93 s at 10 min; first visit 1.5 s / 3.4 s). GPU solve is 2-42 ms everywhere.
+
+Decided by user 2026-12-09: server solving first; host gc5; lower 48 states only (export stays complete, the filter is applied at the graph build). Open: tile size.
+
 ## Review and optimization — 2026-11-14
 
 - Branch `optimize/simplify-service-area`: fixed superseded server-request results/queue handling; planner greedy skips candidates whose previous gain cannot beat the current winner; removed the unused request timer.

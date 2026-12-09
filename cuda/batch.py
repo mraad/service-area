@@ -87,6 +87,9 @@ def main():
     # Invalidate the previous run before writing any new output.
     old = os.path.join(d, f"cuda_timing_{mode}.json")
     if os.path.exists(old):
+        for name in os.listdir(d):  # keep one earlier timing file, not one per run
+            if name.startswith(os.path.basename(old) + "."):
+                os.remove(os.path.join(d, name))
         os.rename(old, f"{old}.{time.time_ns()}")
     old = os.path.join(d, f"cuda_polygons_{mode}.parquet")
     if os.path.exists(old):

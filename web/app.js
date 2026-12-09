@@ -1,5 +1,6 @@
 import { ServiceArea } from "./client/sa.js";
 import { createServiceAreaLayer } from "./client/layer.js";
+import { onHover, signIn, toPolygon as geojsonPolygon } from "./common.js";
 
 const [esriConfig, OAuthInfo, esriId, Graphic, GraphicsLayer, Polygon, Layer, BaseLayerViewGL2D, Point, webMercatorUtils] = await $arcgis.import([
   "@arcgis/core/config.js",
@@ -18,23 +19,7 @@ const viewElement = document.querySelector("arcgis-map");
 const hud = document.getElementById("hud");
 await viewElement.viewOnReady();
 
-// Dark basemap after ArcGIS sign-in (server env ARCGIS_PORTAL_URL / ARCGIS_CLIENT_ID); OSM until then.
-const signin = document.getElementById("signin");
-try {
-  const { portalUrl, clientId } = await (await fetch("config")).json();
-  if (portalUrl && clientId) {
-    esriConfig.portalUrl = portalUrl;
-    esriId.registerOAuthInfos([new OAuthInfo({ appId: clientId, portalUrl, popup: false })]);
-    const sharing = `${portalUrl.replace(/\/$/, "")}/sharing`;
-    const useDark = () => { viewElement.basemap = "dark-gray-vector"; signin.hidden = true; };
-    esriId.checkSignInStatus(sharing).then(useDark).catch(() => {
-      signin.hidden = false;
-      signin.onclick = () => esriId.getCredential(sharing).then(useDark);  // redirects to the portal, returns here
-    });
-  }
-} catch (err) {
-  console.warn("No ArcGIS sign-in config; staying on OSM", err);
-}
+await signIn(viewElement, document.getElementById("signin"), { esriConfig, OAuthInfo, esriId });
 
 const areaLayer = new GraphicsLayer();
 const FILLED = { type: "simple-fill", color: [0, 110, 200, 0.25], outline: { color: [0, 80, 160, 0.9], width: 1.5 } };
@@ -106,11 +91,7 @@ let inFlight = null;
 let pending = null;
 let lastPoint = null;
 
-function toPolygon(geojson) {
-  const rings = geojson.type === "Polygon" ? geojson.coordinates
-    : geojson.type === "MultiPolygon" ? geojson.coordinates.flat() : [];
-  return new Polygon({ rings, spatialReference: { wkid: 4326 } });
-}
+const toPolygon = (geojson) => geojsonPolygon(Polygon, geojson);
 
 async function solveServer(point) {
   if (inFlight) {
@@ -142,19 +123,7 @@ async function solveServer(point) {
   }
 }
 
-let rafPoint = null;
-viewElement.addEventListener("arcgisViewPointerMove", (event) => {
-  if (mode() !== "hover") return;
-  const { x, y } = event.detail;
-  if (rafPoint === null) {
-    requestAnimationFrame(() => {
-      const mp = viewElement.toMap(rafPoint);
-      rafPoint = null;
-      if (mp) solve(mp);
-    });
-  }
-  rafPoint = { x, y };
-});
+onHover(viewElement, () => mode() === "hover", solve);
 
 viewElement.addEventListener("arcgisViewClick", (event) => {
   if (mode() === "click") solve(event.detail.mapPoint);

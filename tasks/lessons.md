@@ -2,3 +2,4 @@
 - Preserve timing metrics for both Windows ArcPy and CUDA runs alongside parity results. Compare matching inputs and settings; fidelity remains the first priority.
 - `rsync ... $h:service-area/` in zsh copied locally into `gpu-x86a/`, `gpu-arma/` (`:s` is a zsh modifier), so remotes were not updated and a check ran on old files; rule: write `"${h}:path"` and confirm remote content after a sync.
 - Chained a shell check (`grep -c ... &&`) before an edit script; the check exited 1, the edit never ran, and a parity run measured old code; rule: run edits unconditionally and confirm the changed text (or file hash) before any run that depends on it.
+- Ran a heredoc edit in a && chain and read only the tail of a background log; the edit's assertion failed, the file was unchanged, and a 15-minute check ran on old code; rule: after a scripted edit, grep the new text on the machine that runs it before starting the run.
