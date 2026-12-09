@@ -123,6 +123,46 @@ class DirectedTest(unittest.TestCase):
                 fin = np.isfinite(ref)
                 np.testing.assert_allclose(dist[f][fin], ref[fin], rtol=0, atol=1e-12)
 
+    def test_reach_sparse_equals_dense(self):
+        """One start point at a time on kept arrays gives the records of reached(sssp()), solve after solve."""
+        rng = np.random.default_rng(11)
+        n = 30
+        u, v = [], []
+        for i in range(n):
+            for j in range(n):
+                for di, dj in ((1, 0), (0, 1)):
+                    if i + di < n and j + dj < n and rng.random() < 0.9:
+                        u.append(i * n + j)
+                        v.append((i + di) * n + j + dj)
+        E = len(u)
+        wf, wb = rng.uniform(0.05, 0.6, E), rng.uniform(0.05, 0.6, E)
+        wf[rng.random(E) < 0.15] = np.inf
+        wb[rng.random(E) < 0.15] = np.inf
+        g = engine.Graph.from_arrays(np.arange(E), np.array(u), np.array(v), wf, wb)
+        e, frac = rng.integers(0, E, 40), rng.random(40)
+        frac[:4] = [0.0, 1.0] * 2
+        for breaks in ([1.0, 5.0], [0.3], [1e9]):
+            for k in range(40):
+                dense = g.reached(g.sssp(e[k:k + 1], frac[k:k + 1], max(breaks)), e[k:k + 1], frac[k:k + 1], breaks)
+                sparse = g.reach_sparse(e[k], frac[k], breaks)
+                for key in dense:
+                    np.testing.assert_array_equal(sparse[key], dense[key], err_msg=key)
+
+    def test_reach_sparse_after_a_failed_solve(self):
+        """A solve that fails after the kernel must not leave its costs for the next solve."""
+        g = engine.Graph.from_arrays(np.arange(3), np.array([0, 1, 2]), np.array([1, 2, 3]), [1.0, 1.0, 1.0], [1.0, 1.0, 1.0])
+        want = g.reach_sparse(2, 0.5, [0.6])
+        unique = engine.cp.unique
+        engine.cp.unique = lambda *a, **k: (_ for _ in ()).throw(MemoryError("test"))
+        try:
+            with self.assertRaises(MemoryError):
+                g.reach_sparse(0, 0.5, [10.0])  # reaches every node
+        finally:
+            engine.cp.unique = unique
+        got = g.reach_sparse(2, 0.5, [0.6])
+        for key in want:
+            np.testing.assert_array_equal(got[key], want[key], err_msg=key)
+
     def test_one_way_intervals(self):
         # nodes 1 - 2 - 3. Edge 0: 1 <-> 2, 2 min along, 4 min against. Edge 1: 2 -> 3 only, 4 min.
         g = engine.Graph.from_arrays([10, 20], np.array([1, 2]), np.array([2, 3]), [2.0, 4.0], [4.0, np.inf])

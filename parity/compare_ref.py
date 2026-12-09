@@ -1,4 +1,4 @@
-"""Parity on the StreetMap Premium network: CUDA lines (cuda/batch_smp.py) against the NetworkX reference.
+"""Parity on the StreetMap Premium network: CUDA lines (cuda/batch_national.py) against the NetworkX reference.
 
 usage: python parity/compare_ref.py [--ref work/SMP/ref_nx] [--cuda work/SMP/cuda]
 

@@ -19,7 +19,7 @@ for (const selected of ["server", "client", "both"]) {
 console.log("OK engine deep links without a starting location");
 
 // An aborted request may finish after its replacement has already started.
-const server = source.slice(source.indexOf("async function solveServer"), source.indexOf("let rafPoint"));
+const server = source.slice(source.indexOf("async function solveServer"), source.indexOf("onHover(viewElement"));
 const requests = [], state = { area: {}, hudText: {} };
 const context = {
   ...state, AbortController, performance,

@@ -10,7 +10,7 @@ import shapely
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "cuda"))
 import engine  # noqa: E402
-from polygons import TERR_FT, TRIM_FT, Builder  # noqa: E402
+from polygons import TERR_FT, TRIM_FT, Builder, noded_faces  # noqa: E402
 from test_engine import write  # noqa: E402
 
 
@@ -56,6 +56,21 @@ class PolygonRules(unittest.TestCase):
         b = builder([shapely.LineString([(0, 0), (2000, 0)])])
         self.assertEqual(b.piece_n[0], int(np.ceil(2000 / TERR_FT)))
 
+
+
+class NodedFacesTest(unittest.TestCase):
+    def test_bridge_crossing(self):
+        """A street that crosses a block with no node (a bridge) splits it; both halves list the bridge street."""
+        sq = [((0, 0), (100, 0)), ((100, 0), (100, 100)), ((100, 100), (0, 100)), ((0, 100), (0, 0))]
+        bridge = ((50, -20), (50, 120))   # crosses the bottom and top sides, shares no end point with them
+        outside = ((100, 0), (200, 0))    # touches the block at one node only
+        geom = shapely.linestrings([list(s) for s in sq + [bridge, outside]])
+        faces, streets = noded_faces(geom, shapely.STRtree(geom))
+        self.assertEqual(len(faces), 2)
+        self.assertEqual(sorted(round(f.area) for f in faces), [5000, 5000])
+        left = int(np.argmin([f.centroid.x for f in faces]))
+        self.assertEqual(sorted(streets[left].tolist()), [0, 2, 3, 4])       # bottom, top, left side, bridge
+        self.assertEqual(sorted(streets[1 - left].tolist()), [0, 1, 2, 4])   # bottom, right side, top, bridge
 
 if __name__ == "__main__":
     unittest.main()

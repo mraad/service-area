@@ -491,7 +491,7 @@ If it does not, the sign-in fails.
   <tr><td><code>docs/make_cutoff_figures.py</code></td><td>Makes the crash 1800 comparison figure from the preserved repair and split experiments.</td></tr>
   <tr><td><code>docs/</code></td><td>Figure script and figures.</td></tr>
   <tr><td><code>tasks/</code></td><td>Task list and lessons.</td></tr>
-  <tr><td><code>work/</code>, <code>data/</code></td><td>Data and outputs. Git ignores these folders.</td></tr>
+  <tr><td><code>work/</code>, <code>data/</code></td><td>Data and outputs. Git ignores these folders, except the test data <code>work/Adams</code> and <code>work/Adams_s100</code> (3.1).</td></tr>
 </table>
 
 <h2 id="known-limits">13. Known limits</h2>

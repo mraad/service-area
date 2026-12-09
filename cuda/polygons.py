@@ -19,20 +19,48 @@ TERR_FT = 50.0  # streets are cut into pieces of at most this length for the nea
 MIN_HOLE_FT2 = 1e-6  # union leaves zero-area holes (~1e-20 ft2) where flat caps nearly touch; real holes are >10 ft2
 
 
+def noded_faces(geom, tree):
+    """Faces of streets that can cross with no node (bridges): (faces, streets of each face).
+
+    polygonize needs lines that meet only at their ends; with crossings its faces change with the set of
+    lines it is given. The lines are split at every crossing first, so a face depends only on the streets
+    near it. The streets of a face are the streets with a piece on its boundary or inside it.
+    """
+    pieces = shapely.get_parts(shapely.node(shapely.multilinestrings(geom)))
+    _, first = np.unique(shapely.to_wkb(shapely.normalize(pieces)), return_index=True)  # equal lines give equal pieces
+    pieces = pieces[np.sort(first)]
+    faces = shapely.get_parts(shapely.polygonize(pieces))
+    mid = shapely.line_interpolate_point(pieces, 0.5, normalized=True)
+    pi, si = tree.query(mid, predicate="dwithin", distance=1e-6)  # the street(s) each piece is a part of
+    order = np.argsort(pi, kind="stable")
+    si, ptr = si[order], np.concatenate([[0], np.cumsum(np.bincount(pi, minlength=len(pieces)))])
+    fi, pj = shapely.STRtree(pieces).query(faces, predicate="covers")
+    n = ptr[pj + 1] - ptr[pj]
+    pair = np.unique(np.column_stack([np.repeat(fi, n), si[np.repeat(ptr[pj] - (np.cumsum(n) - n), n) + np.arange(n.sum())]]), axis=0)
+    cut = np.searchsorted(pair[:, 0], np.arange(len(faces) + 1))
+    return faces, [pair[cut[i]:cut[i + 1], 1] for i in range(len(faces))]
+
+
 class Builder:
-    def __init__(self, graph, trim_ft=TRIM_FT):
+    def __init__(self, graph, trim_ft=TRIM_FT, node=False, piece_n=None):
+        """node: the streets can cross with no node (StreetMap Premium); faces are then made by noded_faces.
+        piece_n: pieces per street for the nearest-street cells, when the caller must fix them (tiles of one
+        network must cut a street the same way); default: from the length."""
         self.g, self.trim = graph, trim_ft
         g = graph
-        _, first = np.unique(shapely.to_wkb(shapely.normalize(g.geom)), return_index=True)
-        self.faces = shapely.get_parts(shapely.polygonize(g.geom[np.sort(first)]))
-        # A freeway or ramp crossing a street with no node (an overpass) can make polygonize return a
-        # self-intersecting ring; union_all then fails. Only those faces are repaired: valid faces stay as they are.
-        bad = ~shapely.is_valid(self.faces)
-        self.faces[bad] = shapely.make_valid(self.faces[bad])
-        self.face_edges = [
-            np.union1d(g.tree.query(shapely.buffer(f.boundary, 0.05), predicate="contains"),
-                       g.tree.query(shapely.buffer(f, -0.05), predicate="intersects"))
-            for f in self.faces]
+        if node:
+            self.faces, self.face_edges = noded_faces(g.geom, g.tree)
+        else:
+            _, first = np.unique(shapely.to_wkb(shapely.normalize(g.geom)), return_index=True)
+            self.faces = shapely.get_parts(shapely.polygonize(g.geom[np.sort(first)]))
+            # A freeway or ramp crossing a street with no node (an overpass) can make polygonize return a
+            # self-intersecting ring; union_all then fails. Only those faces are repaired: valid faces stay as they are.
+            bad = ~shapely.is_valid(self.faces)
+            self.faces[bad] = shapely.make_valid(self.faces[bad])
+            self.face_edges = [
+                np.union1d(g.tree.query(shapely.buffer(f.boundary, 0.05), predicate="contains"),
+                           g.tree.query(shapely.buffer(f, -0.05), predicate="intersects"))
+                for f in self.faces]
         self.faces_of_edge = [[] for _ in range(len(g.w))]
         for i, fe in enumerate(self.face_edges):
             for e in fe:
@@ -53,7 +81,7 @@ class Builder:
         # equal pieces; piece k is cells[piece_cell[piece_off[e] + k]], the Voronoi cell of its midpoint.
         # shortcut: cells are point-Voronoi cells of piece midpoints, so a border between two streets is off by
         # up to TERR_FT / 2; use a segment Voronoi if borders must be exact.
-        self.piece_n = np.maximum(1, np.ceil(shapely.length(g.geom) / TERR_FT)).astype(np.int64)
+        self.piece_n = np.maximum(1, np.ceil(shapely.length(g.geom) / TERR_FT)).astype(np.int64) if piece_n is None else piece_n
         self.piece_off = np.concatenate([[0], np.cumsum(self.piece_n)])
         e = np.repeat(np.arange(len(g.w)), self.piece_n)
         k = np.arange(self.piece_off[-1]) - self.piece_off[e]
@@ -121,11 +149,11 @@ class Builder:
         return _drop_micro_holes(shapely.intersection(shapely.union_all(parts), territory))
 
 
-def _drop_micro_holes(geom):
+def _drop_micro_holes(geom, min_area=MIN_HOLE_FT2):
     polys = []
     for p in shapely.get_parts(geom):
         if p.geom_type != "Polygon" or p.is_empty:  # an intersection can leave points or lines where parts only touch
             continue
-        holes = [r for r in p.interiors if shapely.area(shapely.Polygon(r)) >= MIN_HOLE_FT2]
+        holes = [r for r in p.interiors if shapely.area(shapely.Polygon(r)) >= min_area]
         polys.append(shapely.Polygon(p.exterior, holes))
     return polys[0] if len(polys) == 1 else shapely.MultiPolygon(polys) if polys else shapely.Polygon()
