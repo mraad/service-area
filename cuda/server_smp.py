@@ -2,7 +2,8 @@
 
 usage: python cuda/server_smp.py [--graph work/SMP/graph] [--port 8765]     page: /national.html
 GET /sa?lon=&lat=&minutes=1..10  -> GeoJSON Feature (WGS84). properties: the time of each stage in ms
-                                    (snap, solve, polygon, total), streets reached, tiles used, tiles made (cold)
+                                    (snap, solve, polygon, total), streets reached, tiles used, tiles made (cold),
+                                    tiles that have their fast tables (fast)
 GET /config                      -> {portalUrl, clientId, national: {streets, nodes, states, load_s}}
 """
 import json
@@ -44,7 +45,7 @@ def sa(lon: float = Query(ge=-125.5, le=-66.0, allow_inf_nan=False),  # the lowe
         geom, info = nat.polygon(edges, ivs, pool, union_pool)
         t3 = time.perf_counter()
         props.update(streets=len(edges), solve_ms=round((t2 - t1) * 1000, 2), polygon_ms=round((t3 - t2) * 1000, 2),
-                     tiles=info["tiles"], cold=info["cold"], build_ms=round(info["build_ms"], 2))
+                     tiles=info["tiles"], cold=info["cold"], fast=info["fast"], build_ms=round(info["build_ms"], 2))
     props["total_ms"] = round((time.perf_counter() - t0) * 1000, 2)
     body = '{"type":"Feature","properties":%s,"geometry":%s}' % (json.dumps(props), shapely.to_geojson(nat.ll(geom)))
     return Response(body, media_type="application/json")
