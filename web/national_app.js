@@ -60,7 +60,7 @@ async function solve(point) {
     start.geometry = point;
     hud.textContent = p.streets === undefined ? `No street within 5 km (${(p.snap_m / 1000).toFixed(1)} km).`
       : `${p.streets.toLocaleString()} streets reached\nsolve (GPU) ${p.solve_ms.toFixed(1)} ms\npolygon ${p.polygon_ms.toFixed(1)} ms`
-        + ` (${p.tiles} tiles, ${p.cold} new)\nserver total ${p.total_ms.toFixed(1)} ms\nbrowser wait ${(performance.now() - t0).toFixed(0)} ms`;
+        + ` (${p.tiles} tiles, ${p.cold} new, ${p.fast} fast)\nserver total ${p.total_ms.toFixed(1)} ms\nbrowser wait ${(performance.now() - t0).toFixed(0)} ms`;
   } catch (err) {
     if (inFlight === ctrl && err.name !== "AbortError") { area.geometry = null; hud.textContent = `Error: ${err.message}`; }  // no stale polygon
   } finally {

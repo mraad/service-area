@@ -56,6 +56,31 @@ class PolygonRules(unittest.TestCase):
         b = builder([shapely.LineString([(0, 0), (2000, 0)])])
         self.assertEqual(b.piece_n[0], int(np.ceil(2000 / TERR_FT)))
 
+    def test_polygon_fast_is_the_same_set(self):
+        """A 4 x 4 grid of 600 ft blocks, reached in part: polygon_fast (with and without a clip) = polygon."""
+        n, s = 5, 600.0
+        lines = [shapely.LineString([(i * s, j * s), ((i + 1) * s, j * s)]) for i in range(n - 1) for j in range(n)]
+        lines += [shapely.LineString([(i * s, j * s), (i * s, (j + 1) * s)]) for i in range(n) for j in range(n - 1)]
+        b = builder(lines)
+        mid = shapely.get_coordinates(shapely.centroid(b.g.geom)).sum(axis=1)
+        full = np.nonzero(mid > 3.8 * s)[0]  # a corner of the grid, with the last street: some blocks are filled
+        part = np.nonzero((mid <= 3.8 * s) & (mid > 2.8 * s))[0]
+        filled = b.classify(full, [[[0.0, 1.0]]] * len(full))[3]
+        self.assertGreater(len(filled), 1)
+        b.face_edges[filled[0]] = np.array([-1])  # as national.Tile marks a block that must never be filled
+        part_ivs = [[[[0.0, 0.4]], [[0.3, 1.0]]][i % 2] for i in range(len(part))]
+        want = b.polygon(np.concatenate([full, part]), [[[0.0, 1.0]]] * len(full) + part_ivs)
+        self.assertEqual(len(b.classify(full, [[[0.0, 1.0]]] * len(full))[3]), len(filled) - 1)
+        for clip in (None, shapely.box(s / 2, s / 2, 3 * s, 3 * s)):
+            b.fast_tables(clip)
+            self.assertGreater((b.solid > 0).sum(), 0)
+            got = b.polygon_fast(full, part, part_ivs)
+            if clip is not None:
+                got, ref = shapely.intersection(got, clip), shapely.intersection(want, clip)
+            else:
+                ref = want
+            self.assertLess(shapely.symmetric_difference(got, ref).area, 1e-6)
+
 
 
 class NodedFacesTest(unittest.TestCase):

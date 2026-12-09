@@ -1,5 +1,6 @@
 # Tiled against untiled polygons, national StreetMap Premium graph
 
+- Tiles use: Builder.polygon_fast.
 - Start points: 25 random streets and 25 random places, seed 7; breaks [1.0, 5.0, 10.0] min.
 - Polygons: 150; pass (IoU >= 0.99 and Hausdorff <= 50 ft): 146; fail: 4.
 - Minimum IoU: 0.999933; maximum Hausdorff: 328.10 ft.

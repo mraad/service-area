@@ -5,6 +5,8 @@ usage: python parity/latency_smp.py [--base http://localhost:8765] [--n 100] [--
 Two sets of start points: the centres of 20 large cities (dense streets), each moved by up to 2 km, and
 --n random places in the lower 48 states with a street within 5 km (mostly rural).
 Each request is sent two times: the first can make new tiles (first visit), the second finds them (warm).
+A tile makes the tables of Builder.polygon_fast in the background after its first use; the third visit (fast)
+is sent when every tile of the request has them.
 Times are server times from the response (solve = GPU shortest paths, polygon = tiles + union) and the round trip.
 """
 import json
@@ -43,12 +45,21 @@ rows = ["| start points | minutes | visit | n | streets reached p50 | solve p50 
         "|---|---|---|---|---|---|---|---|---|---|---|---|"]
 for name, pts in sets.items():
     for m in (1, 5, 10):
-        runs = {"first": [], "warm": []}
+        runs = {"first": [], "warm": [], "fast": []}
         for lon, lat in pts:
             for visit in ("first", "warm"):
                 p = get(lon, lat, m)
                 if "streets" in p:
                     runs[visit].append(p)
+        for lon, lat in pts:  # fast: after the background tables of the tiles are made
+            for _ in range(240):
+                p = get(lon, lat, m)
+                if "streets" not in p or p["fast"] == p["tiles"]:
+                    break
+                time.sleep(0.5)
+            p = get(lon, lat, m)
+            if "streets" in p and p["fast"] == p["tiles"]:
+                runs["fast"].append(p)
         for visit, ps in runs.items():
             col = lambda k: np.array([p[k] for p in ps])  # noqa: E731
             rows.append(f"| {name} | {m} | {visit} | {len(ps)} | {np.median(col('streets')):.0f} | "

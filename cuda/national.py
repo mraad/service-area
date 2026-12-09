@@ -11,10 +11,11 @@ found once for the whole country (prep/15_faces_smp.py) and are filled here, per
 """
 import json
 import os
+import sys
 import threading
 import time
 from collections import OrderedDict
-from concurrent.futures import Future
+from concurrent.futures import Future, ThreadPoolExecutor
 
 import numpy as np
 import pyarrow.parquet as pq
@@ -54,21 +55,37 @@ class Tile:
         for i in np.nonzero(~shapely.contains(box, b.faces))[0]:
             b.face_edges[i] = np.array([-1])
 
-    def polygon(self, edges, ivs, pool=None):
-        """Polygon of the reached records inside the rectangle, national projection. edges: sorted national indices."""
+    def fast(self):
+        """Make the tables of Builder.polygon_fast; polygon() then uses it."""
+        if self.builder is not None:
+            x0, y0, x1, y1 = self.rect
+            self.builder.fast_tables(shapely.box(0.0, 0.0, (x1 - x0) * self.s, (y1 - y0) * self.s))
+
+    def polygon(self, edges, ivs, pool=None, full=None):
+        """Polygon of the reached records inside the rectangle, national projection. edges: sorted national indices.
+        full: which of edges are fully reached (National.full); needed after fast()."""
         if self.builder is None:
             return shapely.Polygon()
         k = np.searchsorted(edges, self.idx)
         here = np.nonzero((k < len(edges)) & (edges[np.minimum(k, len(edges) - 1)] == self.idx))[0]  # tile streets that are reached
         if len(here) == 0:
             return shapely.Polygon()
-        p = self.builder.polygon(here, [ivs[i] for i in k[here]], pool=pool)
+        if self.builder.solid is None:
+            p = self.builder.polygon(here, [ivs[i] for i in k[here]], pool=pool)
+        else:
+            fl = full[k[here]]
+            p = self.builder.polygon_fast(here[fl], here[~fl], [ivs[i] for i in k[here][~fl]], pool=pool)
         p = shapely.transform(p, lambda c: c / self.s + self.o)
         return shapely.clip_by_rect(p, *self.rect)  # exact rectangle sides: neighbour tiles meet with no gap
 
 
 class National:
-    def __init__(self, d):
+    def __init__(self, d, tables="background"):
+        """tables: when a tile makes the tables of Builder.polygon_fast. "background": after its first answer (made
+        with Builder.polygon), so the first visit does not wait for them. "now": with the tile. "never": the checks."""
+        assert tables in ("background", "now", "never")
+        self.tables = tables
+        self.bg = ThreadPoolExecutor(4) if tables == "background" else None
         t0 = time.perf_counter()
         self.meta = json.load(open(os.path.join(d, "meta.json")))
         a = {k: np.load(os.path.join(d, k + ".npy")) for k in ("eid", "u", "v", "wf", "wb", "k", "coff", "xy")}
@@ -123,12 +140,17 @@ class National:
         ix, iy = key
         try:
             t = Tile(self, ix * TILE_M, iy * TILE_M, (ix + 1) * TILE_M, (iy + 1) * TILE_M)
+            if self.tables == "now":
+                t.fast()
         except BaseException as err:
             with self.lock:
                 self.tiles.pop(key, None)
             f.set_exception(err)
             raise
         f.set_result(t)
+        if self.bg is not None:  # an error here would be lost: the tile would stay slow with no sign of it
+            self.bg.submit(t.fast).add_done_callback(lambda job: job.exception() and print(
+                f"fast tables of tile {key} failed: {job.exception()!r}", file=sys.stderr, flush=True))
         with self.lock:
             self.kept += len(t.idx)
             # drop the least recently used finished tiles; a tile still being made is never the one dropped
@@ -148,16 +170,21 @@ class National:
             out.update((x, y) for x in range(x0, x1 + 1) for y in range(y0, y1 + 1))
         return sorted(out)
 
-    def big_faces(self, edges, ivs):
-        """Faces wider than HALO_M whose streets (boundary and inside) are all fully reached."""
-        full = edges[[iv[0][0] <= POS_EPS and iv[0][1] >= 1.0 - POS_EPS for iv in ivs]]  # merged intervals: full = one interval
+    @staticmethod
+    def full(ivs):
+        """Which streets are fully reached, as Builder.classify decides it (one of the intervals is the whole street)."""
+        return np.array([any(lo <= POS_EPS and hi >= 1.0 - POS_EPS for lo, hi in iv) for iv in ivs], bool)
+
+    def big_faces(self, edges, full):
+        """Faces wider than HALO_M whose streets (boundary and inside) are all fully reached. full: full(ivs)."""
+        full = edges[full]
         lo, hi = np.searchsorted(self.fe_edge, full, "left"), np.searchsorted(self.fe_edge, full, "right")
         n = hi - lo
         face, count = np.unique(self.fe_face[np.repeat(lo - (np.cumsum(n) - n), n) + np.arange(n.sum())], return_counts=True)
         return self.faces[face[count == self.face_n[face]]]
 
     def polygon(self, edges, ivs, pool=None, union_pool=None):
-        """Polygon in the national projection, and {tiles, cold, build_ms}.
+        """Polygon in the national projection, and {tiles, cold, fast, build_ms}; fast: tiles that have their fast tables.
 
         pool runs the tiles; union_pool (a different pool: a tile waits for it) runs the union inside a tile.
         """
@@ -165,10 +192,12 @@ class National:
         keys = self.keys(edges)
         got = list(pool.map(self.tile, keys)) if pool else [self.tile(k) for k in keys]
         t1 = time.perf_counter()
-        run = lambda t: t[0].polygon(edges, ivs, union_pool)  # noqa: E731
+        full = self.full(ivs)
+        fast = sum(t.builder is None or t.builder.solid is not None for t, _ in got)
+        run = lambda t: t[0].polygon(edges, ivs, union_pool, full)  # noqa: E731
         parts = list(pool.map(run, got)) if pool else [run(t) for t in got]
-        geom = _drop_micro_holes(shapely.union_all([p for p in parts if not p.is_empty] + list(self.big_faces(edges, ivs))), MIN_HOLE_FT2 * FT * FT)
-        return geom, {"tiles": len(keys), "cold": sum(c for _, c in got), "build_ms": (t1 - t0) * 1000}
+        geom = _drop_micro_holes(shapely.union_all([p for p in parts if not p.is_empty] + list(self.big_faces(edges, full))), MIN_HOLE_FT2 * FT * FT)
+        return geom, {"tiles": len(keys), "cold": sum(c for _, c in got), "fast": fast, "build_ms": (t1 - t0) * 1000}
 
     def untiled(self, edges, ivs):
         """The same rules with one Builder for the whole reached area: the reference for the tiled polygon."""
