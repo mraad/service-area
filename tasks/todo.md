@@ -39,6 +39,7 @@ Dense-city polygon time, 2026-12-09 (branch `perf/dense-polygon`):
 - A tile answers with `polygon` first; the tables are made in the background (4 threads; dense tile about 1 s, the tile itself about 1 s), so first visits keep their time. `/sa` reports `fast` = tiles that have tables.
 - Measured (gc5, 16 + 16 threads, Columbus 10 min, 18 tiles): 1,085 -> 405 ms; serial 7.8 -> 2.5 s. 96-99 % of city pieces can be solid. `results/latency_smp.md`: city polygon p50 at 10 min 929 -> 432 ms, at 5 min 227 -> 166 ms (visit "fast"); first visit and rural unchanged.
 - Same set as `polygon` in 5 places (symmetric difference under 1e-8 m2 per 1e8 m2). Adams batch outputs byte-identical, Adams gate PASS, 18 Python tests pass.
+- National tile check (150 polygons, `--n 25`), both paths: 146 pass, the same 4 slit-only failures and distances as the earlier run (`results/smp_tiles.md` fast path, `results/smp_tiles_slow.md` first-visit path). Gate still FAIL by that labelled class.
 - Tried and dropped: tables made with the tile (first visit rural 44 -> 382 ms); a per-cell list of near streets (1.7 s and 19 MB per dense tile; a box query per request gives the same time).
 - Left: union of the parts near non-solid cells (50 %) and the two coverage unions of cells (20 %) are what remains per request.
 
