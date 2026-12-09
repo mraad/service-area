@@ -10,16 +10,16 @@ Scope: Adams County, Ohio is the gate county (source layers `Adams_Streets` and 
 
 ## Three machines
 
-Nothing but the Node test and static file edits runs on the Mac. Code is edited here and copied to the remotes (`scp`/`rsync`); the remotes are not git clones.
+Nothing but the Node tests and static file edits runs on the Mac. Code is edited here and copied to the remotes (`scp`/`rsync`); the remotes are not git clones.
 
 | Where | Path | Runs |
 | --- | --- | --- |
-| Mac (this repo) | `~/service-area` | editing, `node tests/test_client.mjs`, browser |
+| Mac (this repo) | this checkout | editing, Node tests (`tests/*.mjs`), browser |
 | `gpu-x86` (Linux, 2× RTX, CUDA 13) | `~/service-area`, venv `.venv` | `cuda/`, `parity/`, `client/`, `docs/`, Python tests |
 | `gpu-arm` (Linux aarch64, NVIDIA GB10, CUDA 13.0) | `~/service-area`, venv `.venv` (uv, same pins as gpu-x86) | alternative to gpu-x86 for `cuda/`, `parity/`, Python tests, server (`client/` not run yet); outputs equal gpu-x86 bit for bit (`results/gpu-arm.md`) |
 | `arcgis-win` (Windows, ArcGIS Pro 3.7, NA licence) | `%USERPROFILE%\service-area` | `prep/` (ArcPy) with `"C:\Program Files\ArcGIS\Pro\bin\Python\envs\arcgispro-py3\python.exe"` |
 
-`work/`, `data/`, `web/data/` are git-ignored and live on the remotes (`web/data/` is also copied to the Mac for the Node test). Stop the gpu-x86 tmux session and the tunnel when a task ends.
+`data/`, `web/data/` and `work/` are git-ignored, except `work/Adams` and `work/Adams_s100` (prepared streets, crashes, the 100-crash sample and its ArcGIS outputs), which are tracked so batch and the parity gate run without an ArcGIS licence; `work/Adams_s100/cuda_*` stays ignored. `web/data/` is built on gpu-x86 and copied to the Mac for the Node tests. The dated experiments in README sections 18–19 name other hosts: `gc5` (GPU) and `mraadmlwin` / `Pro37` (Windows). Stop the gpu-x86 tmux session and the tunnel when a task ends.
 
 ## Commands
 
@@ -35,8 +35,12 @@ Nothing but the Node test and static file edits runs on the Mac. Code is edited 
 # gpu-x86: client data (web/data/adams.bin, adams.json, fixture.json); then copy web/data/ to the Mac
 .venv/bin/python client/build_client_data.py Adams
 
-# Mac: browser engine vs CUDA fixture
-node tests/test_client.mjs
+# Mac: Node tests, one file each, no runner. Fixture-free: test_app.mjs, test_greedy.mjs.
+# The rest need web/data/; test_client_geom.mjs (part 2) and test_planner.mjs also need `npm ci` (geos-wasm).
+node tests/test_client.mjs         # browser engine vs CUDA fixture
+node tests/test_client_arcpy.mjs   # client lines vs ArcPy lines
+node tests/test_client_geom.mjs    # GEOS polygons vs Builder.polygon
+node tests/test_planner.mjs
 
 # live server (binds 127.0.0.1:8765 on gpu-x86) + tunnel
 ssh gpu-x86 "cd ~/service-area && tmux new -d -s sa \"ARCGIS_PORTAL_URL=$ARCGIS_PORTAL_URL ARCGIS_CLIENT_ID=$ARCGIS_CLIENT_ID .venv/bin/python cuda/server.py Adams\""
@@ -57,7 +61,8 @@ Pipeline: `prep/` (ArcPy) → Parquet in `work/<County>[_s<N>]` → `cuda/` → 
 - **`cuda/polygons.py`** `Builder`: the one polygon builder. `classify()` splits reached edges into full edges, partial pieces, node disks and filled faces; `polygon()` unions flat-cap buffers of them, then keeps only the ground whose nearest street piece is reached (Voronoi cells of 50 ft pieces, `TERR_FT`; a piece reached in part counts as reached). `POS_EPS` and `MIN_HOLE_FT2` exist to remove slivers and zero-area holes; do not loosen them.
 - **`cuda/batch.py`** (offline, all crashes) and **`cuda/server.py`** (FastAPI `/sa`, `/config`, `/crashes`, static `web/`) both use `Graph` + `Builder`.
 - **`parity/compare.py`** is the gate. Lines are the exact check against native Network Analyst (cost ≤ 1e-6 min, interval ≤ 1e-6). Polygons are compared with the *same* `Builder` on both sides (IoU ≥ 0.99, Hausdorff ≤ 50 ft); native Esri polygons are reported as reference only, because Esri's polygon generalization is not reproducible. One known residual class, Esri "unsplit break crossing" lines, is labelled but still fails the gate — it is not a tolerance problem, do not widen tolerances to hide it.
-- **Browser engine** (`web/client/`), an alternative to the server, not a replacement: `client/build_client_data.py` bakes the graph, snap geometry and a static mesh (offset by the trim distance in EPSG:3735, then projected to Web Mercator). `sa.js` (`ServiceArea`, no SDK imports, also runs in Node) does snapping and a Float64 Dijkstra and reproduces `Builder.classify` as flags. `layer.js` is a `BaseLayerViewGL2D` WebGL2 layer: a mask pass where rasterization is the union and the fragment shader applies the cutoff per pixel, a depth-tested pass that keeps only pixels whose nearest street piece is reached, then a composite pass. `geom.js` builds the real polygon with GEOS-wasm (same rules, Voronoi cells from `cellXY`). It produces a picture, not geometry. `web/app.js` switches Server | Client | Both and warns when `edgesSha256` in `web/data/adams.json` differs from the server's `/config`.
+- **Browser engine** (`web/client/`), an alternative to the server, not a replacement: `client/build_client_data.py` bakes the graph, snap geometry and a static mesh (offset by the trim distance in EPSG:3735, then projected to Web Mercator). `sa.js` (`ServiceArea`, no SDK imports, also runs in Node) does snapping and a Float64 Dijkstra and reproduces `Builder.classify` as flags. `layer.js` is a `BaseLayerViewGL2D` WebGL2 layer: a mask pass where rasterization is the union and the fragment shader applies the cutoff per pixel, a depth-tested pass that keeps only pixels whose nearest street piece is reached, then a composite pass; it produces a picture, not geometry. `geom.js` builds the real polygon with GEOS-wasm (same rules, Voronoi cells from `cellXY`). `web/app.js` switches Server | Client | Both and warns when `edgesSha256` in `web/data/adams.json` differs from the server's `/config`.
+- **WebGPU pages**: `gpu.js` ports the CUDA kernel to WGSL in fp32 (no f64 in WGSL), used by `web/live.html` (click/hover service area, GEOS polygon) and the station planner (`planner.js`, `web/planner.html`: greedy placement of k stations). In the planner fp32 is only for ranking: reported coverage is recomputed in Float64 with `ServiceArea.solve`. The live page draws its polygon from the fp32 distances when WebGPU works and does not recompute it; `web/client/bench_gpu.html` is the fp32 against Float64 check.
 
 Coupling to respect:
 - A rule change in `Builder.classify` / `polygon` must be mirrored in `sa.js` `flags()`, `geom.js` `polygon()` and the shaders in `layer.js`; `tests/test_client.mjs` and `web/client/check.html` (pixel comparison with `/sa`) catch drift.
